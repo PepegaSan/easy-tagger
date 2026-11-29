@@ -132,10 +132,11 @@ public static class DownloadTags
             Folder = SelectionFolder(picker, selection),
         };
 
-    public static void ToggleContent(DownloadPicker picker, string contentId)
+    public static void ToggleContent(DownloadPicker picker, string contentId, DownloadSelection? selection = null)
     {
-        var contents = picker.LastSelection.Contents ?? [];
-        picker.LastSelection.Contents = contents.Contains(contentId)
+        selection ??= picker.LastSelection;
+        var contents = selection.Contents ?? [];
+        selection.Contents = contents.Contains(contentId)
             ? contents.Where(id => id != contentId).ToList()
             : contents.Append(contentId).Distinct().ToList();
     }

@@ -10,7 +10,7 @@ public static class Renamer
         @"^(?<title>.+?)_(?<dt>\d{8,})(?<rest>(?:_[^_/\\]+)*)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex Illegal = new(@"[<>:""/\\|?*\u0000-\u001f]", RegexOptions.Compiled);
-    static readonly Regex Bracket = new(@"\[[^\]]+\]", RegexOptions.Compiled);
+    static readonly Regex CollisionSuffix = new(@" \(\d+\)$", RegexOptions.Compiled);
 
     public static string Sanitize(string? name)
     {
@@ -45,34 +45,41 @@ public static class Renamer
     public static bool IsTaggedWith(string filename, string modelName)
     {
         var stem = Path.GetFileNameWithoutExtension(filename);
-        var expected = Bracket.Matches(modelName)
-            .Select(match => match.Value.ToLowerInvariant())
-            .ToHashSet();
+        var model = Sanitize(modelName);
+        if (model.Length == 0)
+            return false;
+        if (stem.EndsWith("_" + model, StringComparison.OrdinalIgnoreCase))
+            return true;
+        stem = CollisionSuffix.Replace(stem, "");
+        var expected = TextIds.ParseBracketTags(model).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (expected.Count == 0)
-        {
-            // A plain name such as "Realistic" has no brackets, so the "_Realistic" suffix
-            // BuildNewStem writes is the mark, with or without a " (2)" from a collision.
-            var model = Sanitize(modelName);
-            return model.Length > 0 &&
-                   Regex.IsMatch(stem, "_" + Regex.Escape(model) + @"( \(\d+\))?$", RegexOptions.IgnoreCase);
-        }
+            return stem.EndsWith("_" + model, StringComparison.OrdinalIgnoreCase);
 
-        var present = Bracket.Matches(stem)
-            .Select(match => match.Value.ToLowerInvariant())
-            .ToHashSet();
-        return expected.IsSubsetOf(present);
+        var plain = TextIds.Bracket.Replace(model, "").Trim();
+        if (plain.Length == 0)
+            return expected.IsSubsetOf(TextIds.ParseBracketTags(stem));
+
+        // Only the part after the title can supply the model name and its categories.
+        for (var cut = stem.IndexOf('_'); cut >= 0; cut = stem.IndexOf('_', cut + 1))
+        {
+            var suffix = stem[(cut + 1)..];
+            if (string.Equals(plain, TextIds.Bracket.Replace(suffix, "").Trim(), StringComparison.OrdinalIgnoreCase)
+                && expected.IsSubsetOf(TextIds.ParseBracketTags(suffix)))
+                return true;
+        }
+        return false;
     }
 
     public static string ResolveCollision(string destDir, string stem, string ext)
     {
         var candidate = Path.Combine(destDir, stem + ext);
-        if (!File.Exists(candidate))
+        if (!Path.Exists(candidate))
             return candidate;
         var n = 2;
         while (true)
         {
             candidate = Path.Combine(destDir, $"{stem} ({n}){ext}");
-            if (!File.Exists(candidate))
+            if (!Path.Exists(candidate))
                 return candidate;
             n++;
         }
@@ -93,28 +100,35 @@ public static class Renamer
             destDir = model.Folder;
         Directory.CreateDirectory(destDir);
         var target = ResolveCollision(destDir, result.NewStem, ext);
+        FileVersion? version;
         if (action == "copy")
-            File.Copy(srcPath, target);
+            version = FileVersion.Copy(srcPath, target);
         else
-            File.Move(srcPath, target);
-        return new TagOutcome(srcPath, target, result.MatchedPattern, action);
+        {
+            var source = FileVersion.TryRead(srcPath, hashIfNoId: true)
+                ?? throw new IOException($"Quelldatei nicht lesbar: {srcPath}");
+            version = source.Move(srcPath, Path.GetFullPath(target));
+        }
+        return new TagOutcome(srcPath, Path.GetFullPath(target), result.MatchedPattern, action, TargetVersion: version);
     }
 
-    public static string UndoTag(string sourcePath, string targetPath, string action)
+    public static string UndoTag(TagOutcome entry)
     {
-        targetPath = Path.GetFullPath(targetPath);
-        sourcePath = Path.GetFullPath(sourcePath);
+        var targetPath = Path.GetFullPath(entry.TargetPath);
+        var sourcePath = Path.GetFullPath(entry.SourcePath);
+        var version = entry.TargetVersion ?? throw new InvalidOperationException(
+            $"Für diesen Rückgängig-Eintrag fehlt die Dateiidentität: {targetPath}");
         if (!File.Exists(targetPath))
             throw new FileNotFoundException("Target is gone.", targetPath);
-        if (action == "copy")
+        if (entry.Action == "copy")
         {
-            File.Delete(targetPath);
+            version.Delete(targetPath);
             return sourcePath;
         }
 
         // A re-encoded file is an mp4 now, so it goes back under its old name with the new extension.
         var dest = Path.ChangeExtension(sourcePath, Path.GetExtension(targetPath));
-        if (File.Exists(dest))
+        if (Path.Exists(dest))
         {
             var dir = Path.GetDirectoryName(dest)!;
             var stem = Path.GetFileNameWithoutExtension(dest);
@@ -128,7 +142,7 @@ public static class Renamer
                 Directory.CreateDirectory(parent);
         }
 
-        File.Move(targetPath, dest);
+        version.Move(targetPath, dest);
         return dest;
     }
 
@@ -143,4 +157,5 @@ public static class Renamer
 public sealed record RenameResult(string NewStem, bool MatchedPattern);
 
 // Batch groups the files of one picker run, so "undo last" can revert them together.
-public sealed record TagOutcome(string SourcePath, string TargetPath, bool MatchedPattern, string Action, string? Batch = null);
+public sealed record TagOutcome(string SourcePath, string TargetPath, bool MatchedPattern, string Action,
+    string? Batch = null, FileVersion? TargetVersion = null);

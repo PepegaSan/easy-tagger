@@ -15,6 +15,8 @@ public sealed class PickerWindow : Window
     // The tab shown. It starts on the main window's profile but switching it leaves that profile alone,
     // so a running download watch keeps going while a few files get a model.
     string _profile;
+    DownloadSelection? _downloadDraft;
+    public DownloadSelection? AcceptedDownloadSelection { get; private set; }
     bool _downloads => _profile == TagConfig.ProfileDownloads;
     IPickerProfile View => _config.PickerProfile(_profile);
     readonly WrapPanel _tabs = new() { VerticalAlignment = VerticalAlignment.Center };
@@ -399,22 +401,23 @@ public sealed class PickerWindow : Window
     void BuildDownloads()
     {
         var picker = View.DownloadPicker;
-        AddChoice("type", picker.Types, picker.LastSelection.Type, id => picker.LastSelection.Type = id);
-        AddChoice("target", picker.Targets, picker.LastSelection.Target, id => picker.LastSelection.Target = id);
+        var selection = _downloadDraft ??= picker.LastSelection.Copy();
+        AddChoice("type", picker.Types, selection.Type, id => selection.Type = id);
+        AddChoice("target", picker.Targets, selection.Target, id => selection.Target = id);
         var contents = Row("content");
         foreach (var item in picker.Contents)
         {
             var current = item;
-            var selected = picker.LastSelection.Contents.Contains(current.Id);
+            var selected = selection.Contents.Contains(current.Id);
             var button = Card(current.Label, selected, new Slot("content:" + current.Id, selected, null));
             button.Click += (_, _) =>
             {
-                DownloadTags.ToggleContent(picker, current.Id);
+                DownloadTags.ToggleContent(picker, current.Id, selection);
                 Rebuild();
             };
             contents.Children.Add(button);
         }
-        var applyModel = DownloadTags.SelectionModel(picker);
+        var applyModel = DownloadTags.SelectionModel(picker, selection);
         var apply = Card(UiText.Get("apply"), true, new Slot("apply", true, applyModel));
         apply.Click += (_, _) => Choose(applyModel);
         _buttons.Children.Add(apply);
@@ -505,7 +508,9 @@ public sealed class PickerWindow : Window
     {
         // The model picked here is the one the next picker offers first, so Enter repeats it.
         // Each pick also moves it up in Fav.
-        if (!_downloads && View.Models.Contains(model))
+        if (_downloads)
+            AcceptedDownloadSelection = _downloadDraft;
+        else if (View.Models.Contains(model))
         {
             View.ActiveModel = model.Name;
             model.Uses++;

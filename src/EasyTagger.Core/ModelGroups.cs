@@ -35,7 +35,7 @@ public static class ModelGroups
     public static List<string> ExtraTags(string? name)
     {
         var tags = TextIds.ParseBracketTags(name);
-        return tags.Count <= 1 ? [] : tags.Skip(1).ToList();
+        return (name ?? "").TrimStart().StartsWith('[') ? tags.Skip(1).ToList() : tags;
     }
 
     public static string CanonicalGroupId(string? tag)
@@ -126,31 +126,21 @@ public static class ModelGroups
             desired.Add((groupId, GroupLabel(groupId, clean)));
         }
 
-        var tags = TextIds.ParseBracketTags(name);
-        if (tags.Count == 0)
-        {
-            var extras = string.Join(" ", desired.Select(item => $"[{item.Label}]"));
-            var baseName = (name ?? "").Trim();
-            return baseName.Length == 0 ? extras : $"{baseName} {extras}".Trim();
-        }
-
-        var kept = new List<string>();
+        var text = (name ?? "").Trim();
         var keptIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var tag in tags.Skip(1))
+        var kept = TextIds.Bracket.Replace(text, match =>
         {
+            // A leading bracket names the model. In "Nova [Studio]" the first bracket is a category.
+            if (match.Index == 0 && text.StartsWith('['))
+                return match.Value;
+            var tag = match.Groups["tag"].Value.Trim();
             var groupId = CanonicalGroupId(tag);
             if (drop.Contains(groupId) || !keptIds.Add(groupId))
-                continue;
-            kept.Add(tag);
-        }
-
-        foreach (var (groupId, label) in desired)
-        {
-            if (keptIds.Add(groupId))
-                kept.Add(label);
-        }
-
-        return string.Join(" ", new[] { $"[{tags[0]}]" }.Concat(kept.Select(tag => $"[{tag}]")));
+                return "";
+            return match.Groups["gap"].Value + $"[{tag}]";
+        });
+        var additions = desired.Where(item => keptIds.Add(item.Id)).Select(item => $"[{item.Label}]");
+        return string.Join(" ", additions.Prepend(kept.Trim())).Trim();
     }
 
     public static List<AssignmentRow> AssignmentRows(IEnumerable<ModelCategory>? catalog, FaceModel? model)

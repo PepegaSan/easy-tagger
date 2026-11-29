@@ -6,7 +6,7 @@ namespace EasyTagger.Core;
 
 public static class TextIds
 {
-    static readonly Regex Bracket = new(@"\[([^\]]+)\]", RegexOptions.Compiled);
+    internal static readonly Regex Bracket = new(@"(?<gap>\s*)\[(?<tag>[^\]]+)\]", RegexOptions.Compiled);
 
     public static string Slug(string? value)
     {
@@ -27,7 +27,7 @@ public static class TextIds
 
     public static List<string> ParseBracketTags(string? name) =>
         Bracket.Matches(name ?? "")
-            .Select(match => match.Groups[1].Value.Trim())
+            .Select(match => match.Groups["tag"].Value.Trim())
             .Where(tag => tag.Length > 0)
             .ToList();
 

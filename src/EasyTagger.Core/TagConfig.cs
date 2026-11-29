@@ -37,6 +37,8 @@ public sealed class DownloadSelection
     public string Type { get; set; } = "";
     public string Target { get; set; } = "";
     public List<string> Contents { get; set; } = [];
+
+    public DownloadSelection Copy() => new() { Type = Type, Target = Target, Contents = [.. Contents] };
 }
 
 public sealed class DownloadPicker
@@ -196,11 +198,11 @@ public sealed class TagConfig : IPickerProfile
     public IPickerProfile PickerProfile(string profileId) =>
         profileId != ActiveProfile && Profiles.TryGetValue(profileId, out var state) ? state : this;
 
-    // Action and re-encoding settings of a profile, as a config the tagging code can use directly.
+    // A running job keeps the action and encoder options from the moment it was started.
     public TagConfig SettingsFor(string profileId)
     {
-        if (profileId == ActiveProfile || !Profiles.TryGetValue(profileId, out var state))
-            return this;
+        var state = profileId != ActiveProfile && Profiles.TryGetValue(profileId, out var saved)
+            ? saved : CaptureState();
         var settings = new TagConfig();
         settings.ApplyState(state);
         return settings;

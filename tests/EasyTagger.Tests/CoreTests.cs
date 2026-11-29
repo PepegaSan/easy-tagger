@@ -52,6 +52,16 @@ public class RenamerTests
         Assert.False(Renamer.IsTaggedWith("Unrealistic.mp4", "Realistic"));
     }
 
+    [Theory]
+    [InlineData("clip_Atlas [Studio].mp4", "Nova [Studio]", false)]
+    [InlineData("clip_[Studio]_Nova [Garten].mp4", "Nova [Studio]", false)]
+    [InlineData("clip_Nova [Studio] (2).mp4", "Nova [Studio]", true)]
+    [InlineData("old_title_Nova_X [Garten] [Studio].mp4", "Nova_X [Studio]", true)]
+    public void MixedNamesMatchTheModelAndItsCategories(string file, string model, bool expected)
+    {
+        Assert.Equal(expected, Renamer.IsTaggedWith(file, model));
+    }
+
     [Fact]
     public void UndoAfterReencodeKeepsTheMp4Extension()
     {
@@ -61,7 +71,8 @@ public class RenamerTests
         var encoded = Path.Combine(root, "out", "clip_[Hund].mp4");
         Directory.CreateDirectory(Path.GetDirectoryName(encoded)!);
         File.WriteAllText(encoded, "video");
-        var restored = Renamer.UndoTag(source, encoded, "move");
+        var entry = new TagOutcome(source, encoded, false, "move", TargetVersion: FileVersion.TryRead(encoded, true));
+        var restored = Renamer.UndoTag(entry);
         Assert.Equal(Path.Combine(root, "clip.mp4"), restored);
         Assert.True(File.Exists(restored));
     }
@@ -82,7 +93,7 @@ public class RenamerTests
         Assert.Throws<InvalidOperationException>(() =>
             Renamer.ApplyTag(parked, new FaceModel { Name = "[Hund]", Folder = "" }, "move"));
         Assert.True(File.Exists(outcome.TargetPath));
-        var restored = Renamer.UndoTag(outcome.SourcePath, outcome.TargetPath, outcome.Action);
+        var restored = Renamer.UndoTag(outcome);
         Assert.Equal(source, restored);
         Assert.True(File.Exists(source));
     }
@@ -90,6 +101,28 @@ public class RenamerTests
 
 public class ModelGroupTests
 {
+    [Theory]
+    [InlineData("Nova", "Nova [Studio]")]
+    [InlineData("[Nova]", "[Nova] [Studio]")]
+    [InlineData("Nova [Studio] XL", "Nova [Studio] XL")]
+    [InlineData("[Nova] XL", "[Nova] XL [Studio]")]
+    public void SavingANameWithACategoryTwiceKeepsItsFreeText(string name, string expected)
+    {
+        var model = new FaceModel { Name = name };
+        List<ModelCategory> catalog = [new() { Id = "studio", Label = "Studio" }];
+        var rows = ModelGroups.AssignmentRows(catalog, model);
+        rows[0].Selected = rows[0].InName = true;
+        ModelGroups.ApplyAssignment(model, rows);
+        ModelGroups.ApplyAssignment(model, ModelGroups.AssignmentRows(catalog, model));
+        Assert.Equal(expected, model.Name);
+        Assert.Contains("studio", ModelGroups.IdsFor(model));
+
+        rows = ModelGroups.AssignmentRows(catalog, model);
+        rows[0].InName = false;
+        ModelGroups.ApplyAssignment(model, rows);
+        Assert.Equal(expected.Replace(" [Studio]", ""), model.Name);
+    }
+
     [Fact]
     public void NameTagKeepsItsChipLabel()
     {
@@ -202,6 +235,18 @@ public class ModelGroupTests
 public class DownloadTests
 {
     [Fact]
+    public void ADownloadDraftCanPreviewAllThreeStepsWithoutChangingTheWatchSelection()
+    {
+        var picker = DownloadPicker.CreateDefault();
+        var draft = picker.LastSelection.Copy();
+        draft.Type = "video";
+        draft.Target = "katze";
+        DownloadTags.ToggleContent(picker, "laufen", draft);
+        Assert.Equal("[Video] [Katze] [Sitzen] [Laufen]", DownloadTags.SelectionModel(picker, draft).Name);
+        Assert.Equal("[Clip] [Hund] [Sitzen]", DownloadTags.SelectionModel(picker).Name);
+    }
+
+    [Fact]
     public void SelectionComposesNameAndFolder()
     {
         var picker = DownloadPicker.CreateDefault();
@@ -243,6 +288,32 @@ public class DownloadTests
 public class ConfigTests
 {
     [Fact]
+    public void RunningJobsKeepTheirSettingsAcrossProfileChanges()
+    {
+        var config = TagConfig.CreateDefault();
+        config.Action = "copy";
+        config.ReencodeEnabled = config.ReencodeKeepOriginal = true;
+        config.ReencodeCrf = 17;
+        config.FfmpegPath = @"D:\tools\ffmpeg.exe";
+        var activeJob = config.SettingsFor(TagConfig.ProfileModels);
+        config.SwitchProfile(TagConfig.ProfileDownloads);
+        var otherJob = config.SettingsFor(TagConfig.ProfileModels);
+        config.SwitchProfile(TagConfig.ProfileModels);
+        config.ReencodeEnabled = config.ReencodeKeepOriginal = false;
+        config.ReencodeCrf = 30;
+        config.Action = "move";
+        config.FfmpegPath = "";
+        foreach (var job in new[] { activeJob, otherJob })
+        {
+            Assert.Equal("copy", job.Action);
+            Assert.True(job.ReencodeEnabled);
+            Assert.True(job.ReencodeKeepOriginal);
+            Assert.Equal(17, job.ReencodeCrf);
+            Assert.Equal(@"D:\tools\ffmpeg.exe", job.FfmpegPath);
+        }
+    }
+
+    [Fact]
     public void ProfileSwitchKeepsEachList()
     {
         var config = TagConfig.CreateDefault();
@@ -271,7 +342,7 @@ public class ConfigTests
         Assert.Equal(TagConfig.ProfileModels, config.ActiveProfile);
         Assert.Equal("copy", settings.Action);
         Assert.True(settings.ReencodeEnabled);
-        Assert.Same(config, config.SettingsFor(TagConfig.ProfileModels));
+        Assert.Equal("rename_only", config.SettingsFor(TagConfig.ProfileModels).Action);
 
         config.SwitchProfile(TagConfig.ProfileDownloads);
         Assert.Equal("[Clip] [Katze] [Sitzen]", DownloadTags.SelectionName(config.DownloadPicker));

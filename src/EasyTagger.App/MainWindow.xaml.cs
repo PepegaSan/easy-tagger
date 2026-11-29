@@ -15,7 +15,7 @@ public partial class MainWindow : Window
     readonly DispatcherTimer _timer = new();
     readonly DispatcherTimer _geometryTimer = new() { Interval = TimeSpan.FromMilliseconds(800) };
     readonly Dictionary<string, PendingFile> _pending = new(StringComparer.OrdinalIgnoreCase);
-    readonly HashSet<string> _ignoredAtStart = new(StringComparer.OrdinalIgnoreCase);
+    readonly WatchHistory _watchHistory = new();
     readonly List<TagOutcome> _undo = [];
     readonly List<ModelFolderPlan> _modelFolderPlans = [];
     Forms.NotifyIcon? _tray;
@@ -839,9 +839,9 @@ public partial class MainWindow : Window
                 UiText.Get("model-folder-title"), MessageBoxButton.YesNo) != MessageBoxResult.Yes)
             return;
         var model = BatchModel(App.Config.Models.First(item => item.Name == App.Config.ActiveModel), App.Config.ModelBatchFolder);
-        var action = App.Config.Action;
-        var reencode = App.Config.ReencodeEnabled;
-        var settings = App.Config;
+        var settings = App.Config.SettingsFor(App.Config.ActiveProfile);
+        var action = settings.Action;
+        var reencode = settings.ReencodeEnabled;
         var batch = Guid.NewGuid().ToString("N");
         var cancel = _encodeCancel.Token;
         SetModelFolderBusy(true);
@@ -859,12 +859,11 @@ public partial class MainWindow : Window
                         Dispatcher.Invoke(() => Log(string.Format(UiText.Get("skipped-locked"), Path.GetFileName(plan.SourcePath))));
                         continue;
                     }
-                    var outcome = Renamer.ApplyTag(plan.SourcePath, model, action);
-                    var finalPath = outcome.TargetPath;
+                    var outcome = Renamer.ApplyTag(plan.SourcePath, model, action) with { Batch = batch };
                     if (reencode)
-                        finalPath = await ReencodeAsync(outcome.TargetPath, settings, cancel);
-                    done.Add(outcome with { TargetPath = finalPath, Batch = batch });
-                    Dispatcher.Invoke(() => Log($"{Path.GetFileName(outcome.SourcePath)}  →  {finalPath}"));
+                        outcome = await ReencodeAsync(outcome, settings, cancel);
+                    done.Add(outcome);
+                    Dispatcher.Invoke(() => Log($"{Path.GetFileName(outcome.SourcePath)}  →  {outcome.TargetPath}"));
                 }
                 catch (Exception ex)
                 {
@@ -1060,7 +1059,7 @@ public partial class MainWindow : Window
     {
         _watching = !_watching;
         _pending.Clear();
-        _ignoredAtStart.Clear();
+        _watchHistory.Clear();
         _timer.Interval = TimeSpan.FromSeconds(Math.Max(0.5, App.Config.PollInterval));
         if (_watching)
         {
@@ -1078,7 +1077,7 @@ public partial class MainWindow : Window
             if (!App.Config.ProcessExistingOnStart)
             {
                 foreach (var path in present)
-                    _ignoredAtStart.Add(path);
+                    _watchHistory.IgnoreExisting(path);
                 if (present.Count > 0)
                     Log(string.Format(UiText.Get("watch-ignored"), present.Count));
                 else
@@ -1123,7 +1122,7 @@ public partial class MainWindow : Window
         var batch = Guid.NewGuid().ToString("N");
         foreach (var path in files)
         {
-            _ignoredAtStart.Remove(path);
+            _watchHistory.Forget(path);
             TryTag(path, batch);
         }
     }
@@ -1170,12 +1169,15 @@ public partial class MainWindow : Window
             return;
         }
 
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var path in FileScan.ListCandidates(App.Config))
+        var seen = FileScan.ListCandidates(App.Config).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        _watchHistory.ForgetMissing(seen);
+        foreach (var path in seen)
         {
-            if (_ignoredAtStart.Contains(path))
+            if (_watchHistory.ContainsCurrent(path))
+            {
+                _pending.Remove(path);
                 continue;
-            seen.Add(path);
+            }
             long length;
             try
             {
@@ -1238,8 +1240,8 @@ public partial class MainWindow : Window
         }
         if (Renamer.IsTaggedWith(path, model.Name))
         {
-            if (_ignoredAtStart.Add(path))
-                Log(string.Format(UiText.Get("already-tagged"), Path.GetFileName(path)));
+            _watchHistory.Remember(path, WatchHistory.Inspect(path));
+            Log(string.Format(UiText.Get("already-tagged"), Path.GetFileName(path)));
             return;
         }
         if (App.Config.Action != "rename_only" && string.IsNullOrWhiteSpace(model.Folder))
@@ -1249,12 +1251,11 @@ public partial class MainWindow : Window
         }
         try
         {
-            var outcome = Renamer.ApplyTag(path, model, App.Config.Action) with { Batch = batch };
-            // Die Quelle bleibt beim Kopieren liegen. Ohne diese Marke nimmt
-            // der nächste Durchlauf sie erneut und legt eine weitere Kopie an.
-            _ignoredAtStart.Add(path);
-            // "Rename only" leaves the result in the watched folder; it is done, not new.
-            _ignoredAtStart.Add(outcome.TargetPath);
+            var action = App.Config.Action;
+            var copiedSource = action == "copy" ? WatchHistory.Inspect(path) : null;
+            var outcome = Renamer.ApplyTag(path, model, action) with { Batch = batch };
+            _watchHistory.Remember(path, copiedSource);
+            _watchHistory.Remember(outcome.TargetPath, outcome.TargetVersion);
             Log($"{Path.GetFileName(outcome.SourcePath)}  →  {outcome.TargetPath}");
             if (!App.Config.ReencodeEnabled)
             {
@@ -1262,20 +1263,20 @@ public partial class MainWindow : Window
                 return;
             }
 
-            var settings = App.Config;
+            var settings = App.Config.SettingsFor(App.Config.ActiveProfile);
             var cancel = _encodeCancel.Token;
             _ = Task.Run(async () =>
             {
-                var finalPath = await ReencodeAsync(outcome.TargetPath, settings, cancel);
+                var finished = await ReencodeAsync(outcome, settings, cancel);
 
                 // Der Rückgängig-Eintrag entsteht erst jetzt, mit dem Pfad,
                 // der nach der Neukodierung wirklich auf der Platte liegt.
                 Dispatcher.Invoke(() =>
                 {
-                    _ignoredAtStart.Add(finalPath);
-                    if (!string.Equals(finalPath, outcome.TargetPath, StringComparison.OrdinalIgnoreCase))
-                        Log($"{Path.GetFileName(outcome.TargetPath)}  →  {finalPath}");
-                    PushUndo(outcome with { TargetPath = finalPath });
+                    _watchHistory.Remember(finished.TargetPath, finished.TargetVersion);
+                    if (!string.Equals(finished.TargetPath, outcome.TargetPath, StringComparison.OrdinalIgnoreCase))
+                        Log($"{Path.GetFileName(outcome.TargetPath)}  →  {finished.TargetPath}");
+                    PushUndo(finished);
                 });
             });
         }
@@ -1306,14 +1307,20 @@ public partial class MainWindow : Window
         var last = _undo[^1];
         // Re-encoded files of one run finish at different times, so the run is not always one block.
         var run = last.Batch == null ? [last] : _undo.Where(entry => entry.Batch == last.Batch).ToList();
-
+        if (run.All(entry => entry.TargetVersion == null))
+        {
+            var message = UiText.Get("undo-unverified");
+            Log(message);
+            Notify(message, Forms.ToolTipIcon.Warning);
+            return;
+        }
         var restored = 0;
         for (var index = run.Count - 1; index >= 0; index--)
         {
             var entry = run[index];
             try
             {
-                Log(Renamer.UndoTag(entry.SourcePath, entry.TargetPath, entry.Action));
+                Log(Renamer.UndoTag(entry));
                 _undo.Remove(entry);
                 restored++;
             }
@@ -1324,7 +1331,10 @@ public partial class MainWindow : Window
             }
         }
         SaveUndo();
-        Notify(string.Format(UiText.Get("undo-done"), restored));
+        if (restored == run.Count)
+            Notify(string.Format(UiText.Get("undo-done"), restored));
+        else
+            Notify(string.Format(UiText.Get("undo-incomplete"), restored, run.Count), Forms.ToolTipIcon.Warning);
     }
 
     void Notify(string message, Forms.ToolTipIcon icon = Forms.ToolTipIcon.Info)
@@ -1611,14 +1621,17 @@ public partial class MainWindow : Window
             _picker.Activate();
             return;
         }
-        _picker = new PickerWindow(App.Config, files, (model, profile) => TagChosenFiles(files, model, profile));
-        _picker.Closed += (_, _) =>
+        var picker = new PickerWindow(App.Config, files, (model, profile) => TagChosenFiles(files, model, profile));
+        _picker = picker;
+        picker.Closed += (_, _) =>
         {
             _picker = null;
+            if (!_watching && picker.AcceptedDownloadSelection is { } selection)
+                App.Config.PickerProfile(TagConfig.ProfileDownloads).DownloadPicker.LastSelection = selection;
             Save();
             RefreshAll();
         };
-        _picker.Show();
+        picker.Show();
     }
 
     // Files dropped anywhere on the window go to the same picker the hotkey opens. Preview events,
@@ -1684,15 +1697,14 @@ public partial class MainWindow : Window
                         Dispatcher.Invoke(() => Log(string.Format(UiText.Get("already-tagged"), Path.GetFileName(path))));
                         continue;
                     }
-                    var outcome = Renamer.ApplyTag(path, model, action);
-                    var finalPath = outcome.TargetPath;
+                    var outcome = Renamer.ApplyTag(path, model, action) with { Batch = batch };
                     if (reencode)
-                        finalPath = await ReencodeAsync(outcome.TargetPath, settings, cancel);
+                        outcome = await ReencodeAsync(outcome, settings, cancel);
                     done++;
                     Dispatcher.Invoke(() =>
                     {
-                        PushUndo(outcome with { TargetPath = finalPath, Batch = batch });
-                        Log($"{Path.GetFileName(outcome.SourcePath)}  →  {finalPath}");
+                        PushUndo(outcome);
+                        Log($"{Path.GetFileName(outcome.SourcePath)}  →  {outcome.TargetPath}");
                     });
                 }
                 catch (Exception ex)
@@ -1713,9 +1725,9 @@ public partial class MainWindow : Window
     // Waits for the file before it without holding a thread, so a long queue costs nothing.
     // Never throws: a file that could not be encoded stays tagged as it is, and undo still knows it.
     // The token comes from the start of the run, so "cancel" also skips the files the run has not reached.
-    async Task<string> ReencodeAsync(string path, TagConfig settings, CancellationToken cancel)
+    async Task<TagOutcome> ReencodeAsync(TagOutcome outcome, TagConfig settings, CancellationToken cancel)
     {
-        var name = Path.GetFileName(path);
+        var name = Path.GetFileName(outcome.TargetPath);
         _ = Dispatcher.BeginInvoke(() => CountEncode(+1));
         try
         {
@@ -1723,7 +1735,7 @@ public partial class MainWindow : Window
             try
             {
                 var shown = -1;
-                return Encoder.MaybeReencode(path, settings,
+                return Encoder.ReencodeTagged(outcome, settings,
                     message => Dispatcher.Invoke(() => Log(message)),
                     fraction =>
                     {
@@ -1743,12 +1755,12 @@ public partial class MainWindow : Window
         catch (OperationCanceledException)
         {
             _ = Dispatcher.BeginInvoke(() => Log(string.Format(UiText.Get("encode-cancelled"), name)));
-            return path;
+            return outcome;
         }
         catch (Exception ex)
         {
             _ = Dispatcher.BeginInvoke(() => Log(ex.Message));
-            return path;
+            return outcome;
         }
         finally
         {
@@ -1883,7 +1895,7 @@ public partial class MainWindow : Window
         {
             // The next poll reads the size again.
         }
-        _ignoredAtStart.Remove(path);
+        _watchHistory.Forget(path);
         _pending[path] = new PendingFile(length, 0, DateTime.UtcNow) { LockNoted = true };
         Log(string.Format(UiText.Get("move-blocked"), Path.GetFileName(path)));
     }

@@ -50,6 +50,16 @@ public static class Encoder
         return ReencodeH264(path, config, log, progress, cancel);
     }
 
+    public static TagOutcome ReencodeTagged(TagOutcome outcome, TagConfig config, Action<string> log,
+        Action<double> progress, CancellationToken cancel)
+    {
+        if (!config.ReencodeEnabled || !VideoExtensions.Contains(Path.GetExtension(outcome.TargetPath)))
+            return outcome;
+        var source = outcome.TargetVersion ?? throw new IOException($"Dateiidentität fehlt: {outcome.TargetPath}");
+        var result = EncodeVideo(outcome.TargetPath, source, config, log, progress, cancel);
+        return outcome with { TargetPath = result.Path, TargetVersion = result.Version };
+    }
+
     // progress gets 0 to 1 while ffmpeg runs. Cancelling stops ffmpeg, removes the half-written
     // file and leaves the source as it was, then throws OperationCanceledException.
     public static string ReencodeH264(string srcPath, TagConfig config, Action<string>? log = null,
@@ -63,22 +73,48 @@ public static class Encoder
             return srcPath;
         }
 
+        var version = FileVersion.TryRead(srcPath, hashIfNoId: true)
+            ?? throw new IOException($"Quelldatei nicht lesbar: {srcPath}");
+        return EncodeVideo(srcPath, version, config, log, progress, cancel).Path;
+    }
+
+    static (string Path, FileVersion? Version) EncodeVideo(string srcPath, FileVersion source, TagConfig config,
+        Action<string> log, Action<double>? progress, CancellationToken cancel)
+    {
         var ffmpeg = FindFfmpeg(config);
         if (ffmpeg.Length == 0)
             throw new InvalidOperationException("ffmpeg nicht gefunden");
 
         cancel.ThrowIfCancellationRequested();
-        var info = Probe(srcPath, config);
-        log($"Re-Encode Start: {Path.GetFileName(srcPath)} ({info.Width}x{info.Height} @ {info.Fps.ToString("0.###", CultureInfo.InvariantCulture)} fps)");
-
+        srcPath = Path.GetFullPath(srcPath);
         var folder = Path.GetDirectoryName(srcPath)!;
-        var stem = Path.GetFileNameWithoutExtension(srcPath);
-        var tmpPath = Path.Combine(folder, $"{stem}.__reenc__.mp4");
-        var finalPath = OutputPath(srcPath);
-        var replacesSource = string.Equals(Path.GetFullPath(finalPath), Path.GetFullPath(srcPath), StringComparison.OrdinalIgnoreCase);
-        if (File.Exists(tmpPath))
-            File.Delete(tmpPath);
+        var tmpPath = Path.Combine(folder, $"{Guid.NewGuid():N}.__reenc__.mp4");
+        using (File.Open(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        try
+        {
+            using (var guard = File.OpenRead(srcPath))
+            {
+                source.Verify(guard);
+                var info = Probe(srcPath, config);
+                log($"Re-Encode Start: {Path.GetFileName(srcPath)} ({info.Width}x{info.Height} @ {info.Fps.ToString("0.###", CultureInfo.InvariantCulture)} fps)");
+                var args = EncodeArguments(srcPath, tmpPath, config, info);
+                var (code, error) = RunEncode(ffmpeg, args, info.Duration, progress, cancel);
+                cancel.ThrowIfCancellationRequested();
+                if (code != 0 || new FileInfo(tmpPath).Length < 1000)
+                    throw new InvalidOperationException(string.IsNullOrWhiteSpace(error) ? "ffmpeg fehlgeschlagen" : error[..Math.Min(500, error.Length)]);
+            }
+            var result = PublishEncoded(tmpPath, srcPath, source, config.ReencodeKeepOriginal, log);
+            log($"Re-Encode fertig: {Path.GetFileName(result.Path)}");
+            return result;
+        }
+        finally
+        {
+            TryDelete(tmpPath);
+        }
+    }
 
+    static List<string> EncodeArguments(string srcPath, string tmpPath, TagConfig config, ProbeInfo info)
+    {
         var args = new List<string>
         {
             "-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
@@ -102,50 +138,67 @@ public static class Encoder
             args.AddRange(["-crf", config.ReencodeCrf.ToString(CultureInfo.InvariantCulture)]);
         }
         args.Add(tmpPath);
+        return args;
+    }
 
-        var (code, error) = RunEncode(ffmpeg, args, info.Duration, progress, cancel);
-        if (cancel.IsCancellationRequested)
+    internal static (string Path, FileVersion? Version) PublishEncoded(string temporary, string sourcePath, FileVersion source,
+        bool keepOriginal, Action<string> log)
+    {
+        // Windows needs exclusive access to the replacement. Record its ID before publishing.
+        var encoded = FileVersion.TryRead(temporary, hashIfNoId: true)
+            ?? throw new IOException($"Kodierte Datei nicht lesbar: {temporary}");
+        var folder = Path.GetDirectoryName(sourcePath)!;
+        var finalPath = OutputPath(sourcePath);
+        var original = sourcePath;
+        if (string.Equals(sourcePath, finalPath, StringComparison.OrdinalIgnoreCase))
         {
-            TryDelete(tmpPath);
-            cancel.ThrowIfCancellationRequested();
-        }
-        if (code != 0 || !File.Exists(tmpPath) || new FileInfo(tmpPath).Length < 1000)
-        {
-            if (File.Exists(tmpPath))
-                File.Delete(tmpPath);
-            throw new InvalidOperationException(string.IsNullOrWhiteSpace(error) ? "ffmpeg fehlgeschlagen" : error[..Math.Min(500, error.Length)]);
-        }
-
-        if (config.ReencodeKeepOriginal)
-        {
-            var kept = Path.Combine(folder, $"{stem}.orig{ext}");
-            var n = 2;
-            while (File.Exists(kept))
-            {
-                kept = Path.Combine(folder, $"{stem}.orig ({n}){ext}");
-                n++;
-            }
-            File.Move(srcPath, kept);
-            log($"Original behalten: {Path.GetFileName(kept)}");
+            using (var guard = File.OpenRead(sourcePath))
+                source.Verify(guard);
+            // Replace in one operation. Keep the displaced file until its identity is checked.
+            original = Path.Combine(folder, $"{Guid.NewGuid():N}.original.__reenc__.mp4");
+            File.Replace(temporary, finalPath, original);
         }
         else
         {
-            TryDelete(srcPath);
+            // Never overwrite an MP4 that arrived between name selection and publication.
+            while (true)
+            {
+                try
+                {
+                    File.Move(temporary, finalPath);
+                    break;
+                }
+                catch (IOException) when (File.Exists(temporary) && Path.Exists(finalPath))
+                {
+                    finalPath = OutputPath(sourcePath);
+                }
+            }
         }
 
-        // Only the source itself may be replaced. Any other file under that name belongs to another video.
-        File.Move(tmpPath, finalPath, overwrite: replacesSource);
-
-        // Ein gesperrtes Original mit anderer Endung bekommt nach dem
-        // Umbenennen einen zweiten Versuch, damit keine Doppelung bleibt.
-        if (!config.ReencodeKeepOriginal &&
-            !string.Equals(srcPath, finalPath, StringComparison.OrdinalIgnoreCase))
+        try
         {
-            TryDelete(srcPath);
+            if (keepOriginal)
+            {
+                var kept = Renamer.ResolveCollision(folder, Path.GetFileNameWithoutExtension(sourcePath) + ".orig",
+                    Path.GetExtension(sourcePath));
+                source.Move(original, kept);
+                log($"Original behalten: {Path.GetFileName(kept)}");
+            }
+            else
+            {
+                source.Delete(original);
+            }
         }
-
-        log($"Re-Encode fertig: {Path.GetFileName(finalPath)}");
-        return finalPath;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The encoded result is already complete and can be undone at finalPath.
+            log($"Original unter {original} prüfen: {ex.Message}");
+        }
+        var version = FileVersion.TryRead(finalPath, hashIfNoId: true);
+        // File.Replace transfers the original creation time to the new MP4.
+        if (version != null && (version with { CreatedUtc = encoded.CreatedUtc }) != encoded)
+            version = null;
+        return (finalPath, version);
     }
 
     // Where the mp4 goes. An mp4 of a different video can already sit under the same stem,
@@ -155,7 +208,7 @@ public static class Encoder
         var folder = Path.GetDirectoryName(Path.GetFullPath(srcPath))!;
         var stem = Path.GetFileNameWithoutExtension(srcPath);
         var path = Path.Combine(folder, stem + ".mp4");
-        if (!File.Exists(path) || string.Equals(path, Path.GetFullPath(srcPath), StringComparison.OrdinalIgnoreCase))
+        if (!Path.Exists(path) || string.Equals(path, Path.GetFullPath(srcPath), StringComparison.OrdinalIgnoreCase))
             return path;
         return Renamer.ResolveCollision(folder, stem, ".mp4");
     }
