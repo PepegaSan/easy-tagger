@@ -36,4 +36,4 @@ The screenshots use the built-in sample names Hund, Katze, Familie, and Studio.
 
 ## License
 
-The program is released under the [MIT License](LICENSE). The Inter font files in `src/EasyTagger.App/Fonts` stay under the SIL Open Font License.
+This project is licensed under [MIT + NO CLAUDE (MITNC-1.0)](LICENSE). The Inter font files in `src/EasyTagger.App/Fonts` stay under the SIL Open Font License.
